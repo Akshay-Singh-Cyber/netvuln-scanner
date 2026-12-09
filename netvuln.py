@@ -24,6 +24,8 @@ import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 
 NVD_URL = "https://services.nvd.nist.gov/rest/json/cves/2.0"
+KEV_URL = "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json"
+KEV_BADGE = " <span class='sev' style='background:#000'>KEV</span>"
 HTML_TOP_N = 25  # CVEs shown per service in the HTML; JSON keeps all
 SEVERITY_ORDER = {"CRITICAL": 4, "HIGH": 3, "MEDIUM": 2, "LOW": 1, "NONE": 0, "UNKNOWN": 0}
 
@@ -198,6 +200,35 @@ def parse_cve(cve):
             "cvss_version": version, "description": desc}
 
 
+def load_kev(path=None):
+    """Return {cve_id: entry} from the CISA KEV catalog (downloaded, or a saved JSON file)."""
+    try:
+        if path:
+            with open(path, encoding="utf-8") as f:
+                data = json.load(f)
+        else:
+            with urllib.request.urlopen(KEV_URL, timeout=30) as resp:
+                data = json.load(resp)
+    except Exception as exc:
+        print(f"[!] Could not load CISA KEV ({exc}); continuing without KEV flags.")
+        return {}
+    return {v["cveID"]: v for v in data.get("vulnerabilities", [])}
+
+
+def add_kev_flags(hosts, kev):
+    """Mark every CVE that appears in the KEV catalog. Returns how many were flagged."""
+    flagged = 0
+    for h in hosts:
+        for s in h["services"]:
+            for c in s["cves"]:
+                entry = kev.get(c["id"])
+                c["kev"] = entry is not None
+                c["kev_date_added"] = entry.get("dateAdded", "") if entry else ""
+                c["ransomware"] = entry.get("knownRansomwareCampaignUse", "") if entry else ""
+                flagged += c["kev"]
+    return flagged
+
+
 # --------------------------------------------------------------------------- #
 # 3. Reporting
 # --------------------------------------------------------------------------- #
@@ -210,12 +241,21 @@ def summarize(hosts):
     return counts
 
 
+def cve_rank(c):
+    """Known-exploited CVEs first, then by CVSS score."""
+    return (c.get("kev", False), c["score"] or 0)
+
+
 def service_risk(service):
-    return max((SEVERITY_ORDER.get(c["severity"], 0) for c in service["cves"]), default=0)
+    """Services with a KEV CVE sort above all others, then by worst severity."""
+    has_kev = any(c.get("kev") for c in service["cves"])
+    worst = max((SEVERITY_ORDER.get(c["severity"], 0) for c in service["cves"]), default=0)
+    return (has_kev, worst)
 
 
 def write_html(hosts, target, path):
     counts = summarize(hosts)
+    kev_total = sum(c.get("kev", False) for h in hosts for s in h["services"] for c in s["cves"])
     colors = {"CRITICAL": "#7b1fa2", "HIGH": "#c62828", "MEDIUM": "#ef6c00",
               "LOW": "#2e7d32", "UNKNOWN": "#616161", "NONE": "#616161"}
     e = html.escape
@@ -245,12 +285,13 @@ def write_html(hosts, target, path):
                 body += f"<p class='muted'>{note}</p>"
                 continue
             rows = "".join(
-                f"<tr><td><a href='https://nvd.nist.gov/vuln/detail/{e(c['id'])}'>{e(c['id'])}</a></td>"
+                f"<tr><td><a href='https://nvd.nist.gov/vuln/detail/{e(c['id'])}'>{e(c['id'])}</a>"
+                f"{KEV_BADGE if c.get('kev') else ''}</td>"
                 f"<td><span class='sev' style='background:{colors.get(c['severity'], '#616161')}'>"
                 f"{e(c['severity'])}</span></td>"
                 f"<td>{c['score'] if c['score'] is not None else '-'} <span class='muted'>v{c['cvss_version']}</span></td>"
                 f"<td>{e(c['description'][:220])}{'…' if len(c['description']) > 220 else ''}</td></tr>"
-                for c in sorted(s["cves"], key=lambda c: c["score"] or 0, reverse=True)[:HTML_TOP_N])
+                for c in sorted(s["cves"], key=cve_rank, reverse=True)[:HTML_TOP_N])
             method = "exact CPE match" if s.get("match_method") == "cpe" else "keyword match — verify relevance"
             body += f"<p class='muted'>{len(s['cves'])} CVE(s) via {method}.</p>"
             body += ("<table><tr><th>CVE</th><th>Severity</th><th>CVSS</th><th>Description</th></tr>"
@@ -270,7 +311,7 @@ th,td{{border:1px solid #ddd;padding:6px;text-align:left;vertical-align:top}}th{
 .sev{{color:#fff;padding:2px 6px;border-radius:4px;font-size:.8rem}}.muted{{color:#777}}
 </style></head><body>
 <h1>Network Vulnerability Report</h1>
-<p>Target: <b>{e(target)}</b> · Generated: {stamp} · Hosts up: {len(hosts)}</p>
+<p>Target: <b>{e(target)}</b> · Generated: {stamp} · Hosts up: {len(hosts)} · Known exploited (CISA KEV): <b>{kev_total}</b></p>
 <div class="cards">{cards}</div>{body}
 <p class="muted">CVE data from NIST NVD. Matches are based on detected versions and may include false positives — verify before remediation.</p>
 </body></html>"""
@@ -288,6 +329,7 @@ def main():
     ap.add_argument("-o", "--output", default="report", help="Output file prefix")
     ap.add_argument("--from-xml", help="Skip scanning; parse an existing nmap XML file")
     ap.add_argument("--no-cve", action="store_true", help="Skip NVD lookup (offline mode)")
+    ap.add_argument("--kev-file", help="Use a saved CISA KEV JSON file instead of downloading it")
     ap.add_argument("--max-cves", type=int, default=2000, help="Max CVEs fetched per service (NVD max 2000)")
     args = ap.parse_args()
 
@@ -320,6 +362,12 @@ def main():
             failed = sum(s["lookup"] == "failed" for h in hosts for s in h["services"])
             if failed:
                 print(f"[!] {failed} lookup(s) failed — report is incomplete.")
+
+    if not args.no_cve:
+        kev = load_kev(args.kev_file)
+        if kev:
+            n = add_kev_flags(hosts, kev)
+            print(f"[+] {n} CVE(s) are in the CISA KEV catalog (known exploited)")
 
     with open(f"{args.output}.json", "w") as f:
         json.dump({"target": target, "hosts": hosts}, f, indent=2)
